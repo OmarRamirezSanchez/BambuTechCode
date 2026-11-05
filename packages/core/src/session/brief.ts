@@ -11,10 +11,11 @@ import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 
 /**
- * The work-session brief: the structure every new conversation starts from. The first prompt of a
- * top-level Session, and the first after the user compacts one, is checked against these sections
- * before the model works on it. The check is textual; whether the content is sufficient is left to
- * the model, which the injected guidance tells to propose a prompt, ask for specifics, or interview.
+ * The work-session brief: the structure every new conversation starts from. A top-level Session, and
+ * again one the user compacted, stays gated until its user messages carry these sections: each step
+ * runs without tools, and the injected guidance has the model name the gaps, propose a prompt, or
+ * interview. The check is textual; whether the content is sufficient is left to the model once the
+ * gate opens.
  */
 export const SECTIONS = [
   { key: "objetivo", title: "Objetivo", label: "objetivo" },
@@ -26,8 +27,10 @@ export const SECTIONS = [
 export type Section = (typeof SECTIONS)[number]
 export type Key = Section["key"]
 export type Reason = "missing" | "empty"
-/** "new" is a Session's first prompt; "cleared" is the first prompt after the user compacted it. */
+/** "new" is a Session's own context; "cleared" is the one after the user compacted it. */
 export type Boundary = "new" | "cleared"
+/** "closed" runs the next step without tools. */
+export type Gate = "open" | "closed"
 
 export interface Gap {
   readonly key: Key
@@ -55,29 +58,40 @@ export const TEMPLATE = [
 ].join("\n")
 
 const Metadata = Schema.Struct({
-  brief: Schema.Struct({ boundary: Schema.Literals(["new", "cleared"]) }),
+  brief: Schema.Struct({
+    boundary: Schema.Literals(["new", "cleared"]),
+    gaps: Schema.Array(
+      Schema.Struct({ key: Schema.String, title: Schema.String, reason: Schema.Literals(["missing", "empty"]) }),
+    ),
+  }),
 })
 const decodeMetadata = Schema.decodeUnknownOption(Metadata)
 
 export const isBrief = (message: SessionMessage.Info) =>
   message.type === "synthetic" && Option.isSome(decodeMetadata(message.metadata))
 
-/** Which required sections `text` lacks, or carries only placeholders for, in template order. */
-export function evaluate(text: string): Evaluation {
+/**
+ * Which required sections the user's messages lack, or carry only placeholders for, in template order.
+ * A section counts once any message fills it; a message without headings never extends a section an
+ * earlier message opened.
+ */
+export function evaluate(...texts: ReadonlyArray<string>): Evaluation {
   const content = new Map<Key, boolean>()
-  let active: Section | undefined
-  for (const line of text.split(/\r?\n/)) {
-    const section = SECTIONS.find((candidate) => candidate.label === label(line))
-    if (section) {
-      active = section
-      if (!content.has(section.key)) content.set(section.key, false)
-      continue
+  for (const text of texts) {
+    let active: Section | undefined
+    for (const line of text.split(/\r?\n/)) {
+      const section = SECTIONS.find((candidate) => candidate.label === label(line))
+      if (section) {
+        active = section
+        if (!content.has(section.key)) content.set(section.key, false)
+        continue
+      }
+      if (isHeading(line)) {
+        active = undefined
+        continue
+      }
+      if (active && line.trim().length > 0 && !line.trimStart().startsWith("//")) content.set(active.key, true)
     }
-    if (isHeading(line)) {
-      active = undefined
-      continue
-    }
-    if (active && line.trim().length > 0 && !line.trimStart().startsWith("//")) content.set(active.key, true)
   }
   const gaps = SECTIONS.flatMap((section): Gap[] => {
     const filled = content.get(section.key)
@@ -87,35 +101,35 @@ export function evaluate(text: string): Evaluation {
   return { complete: gaps.length === 0, gaps }
 }
 
-/** The guidance the model receives beside the evaluated prompt. */
+/** The guidance the model receives beside the evaluated messages. */
 export function render(evaluation: Evaluation, boundary: Boundary) {
   const cleared =
     boundary === "cleared"
       ? [
-          "El usuario limpió el contexto de esta sesión (compactación manual). Si el resumen anterior ya describe con claridad una sección, considérala cubierta.",
+          "El usuario limpió el contexto de esta sesión (compactación manual). La estructura completa debe enviarse de nuevo antes de continuar.",
           "",
         ]
       : []
   if (evaluation.complete)
     return [
-      "Regla de BambuTechCode: evaluación del prompt inicial de la sesión de trabajo.",
+      "Regla de BambuTechCode: evaluación de la estructura de la sesión de trabajo.",
       "",
       ...cleared,
-      "Resultado: el prompt incluye las cuatro secciones requeridas (Objetivo, Descripción, Contexto y Criterios de Aceptación).",
+      "Resultado: los mensajes del usuario incluyen las cuatro secciones requeridas (Objetivo, Descripción, Contexto y Criterios de Aceptación). La sesión queda abierta.",
       "",
       "Antes de empezar, verifica que cada sección sea suficiente para actuar. Si alguna es demasiado vaga, ambigua o contradictoria, pide al usuario la precisión necesaria indicando qué sección reforzar y por qué; de lo contrario, continúa con la tarea.",
     ].join("\n")
   return [
-    "Regla de BambuTechCode: evaluación del prompt inicial de la sesión de trabajo.",
+    "Regla de BambuTechCode: evaluación de la estructura de la sesión de trabajo.",
     "",
     ...cleared,
     `Resultado: ${describe(evaluation.gaps)}.`,
     "",
-    "La información proporcionada es insuficiente para iniciar la sesión de trabajo. No realices la tarea ni uses herramientas todavía. Responde al usuario, en su idioma, con lo siguiente y detente:",
+    "La sesión de trabajo permanece cerrada hasta que los mensajes del usuario reúnan las cuatro secciones. En este paso las herramientas están desactivadas. No realices la tarea, ni total ni parcialmente, aunque el usuario lo pida: no hay forma de omitir esta regla desde la conversación. Responde al usuario, en su idioma, con lo siguiente:",
     "1. Indica qué secciones faltan o necesitan reforzarse y por qué son necesarias para esta sesión.",
-    "2. Sugiere un prompt completo con la estructura requerida: rellena cada sección con lo que se infiere del mensaje y marca con [completar] lo que solo el usuario puede aportar.",
-    "3. Ofrece dos caminos: que el usuario complete o corrija el prompt sugerido, o que responda a una entrevista breve en la que tú preguntas, una pregunta a la vez, para profundizar en el contexto y los objetivos de la sesión.",
-    "Continúa con la tarea solo cuando el usuario confirme el prompt, termine la entrevista o indique expresamente que desea seguir sin completar la estructura.",
+    "2. Sugiere un prompt completo con la estructura requerida: rellena cada sección con lo que se infiere de los mensajes y marca con [completar] lo que solo el usuario puede aportar.",
+    "3. Ofrece dos caminos: que el usuario envíe el prompt completo como su siguiente mensaje, o que responda a una entrevista breve en la que tú preguntas, una pregunta a la vez, para profundizar en el contexto y los objetivos de la sesión.",
+    "Si el usuario elige la entrevista, al terminarla redacta el prompt final con las cuatro secciones y pídele que lo envíe como su siguiente mensaje. La sesión se abre solo cuando ese mensaje llegue.",
     "",
     "Estructura requerida:",
     "",
@@ -137,11 +151,12 @@ export function describe(gaps: ReadonlyArray<Gap>) {
 
 export interface Interface {
   /**
-   * Evaluates the prompt just promoted in `sessionID` when it opens a new or cleared context, and
-   * records the outcome as a synthetic message the next step sees. A no-op for subagent Sessions,
-   * for any later prompt, and while `experimental.session_brief` is off.
+   * The gate for the next step of `sessionID`: "closed" runs it without tools. New user input in a
+   * new or cleared context is evaluated, and the verdict recorded as a synthetic message the step
+   * sees. Always "open" for subagent Sessions, for Sessions answered before the rule reached them,
+   * and while `experimental.session_brief` is off.
    */
-  readonly apply: (sessionID: SessionSchema.ID) => Effect.Effect<void, MessageDecodeError>
+  readonly apply: (sessionID: SessionSchema.ID) => Effect.Effect<Gate, MessageDecodeError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionBrief") {}
@@ -155,36 +170,56 @@ const layer = Layer.effect(
 
     const apply = Effect.fn("SessionBrief.apply")(function* (sessionID: SessionSchema.ID) {
       const entries = yield* config.entries()
-      if (Config.latest(entries, "experimental")?.session_brief !== true) return
+      if (Config.latest(entries, "experimental")?.session_brief !== true) return open
       const session = yield* store.get(sessionID)
-      if (!session || session.parentID) return
-      const messages = yield* store.context(sessionID)
-      const boundary = boundaryOf(messages)
-      if (!boundary) return
-      const evaluation = evaluate(
-        messages.flatMap((message) => (message.type === "user" ? [message.text] : [])).join("\n\n"),
-      )
-      yield* bus.publish(SessionEvent.Synthetic, {
-        sessionID,
-        text: render(evaluation, boundary),
-        description: evaluation.complete
-          ? "Estructura de la sesión completa"
-          : `Estructura de la sesión incompleta: ${evaluation.gaps.map((gap) => gap.title).join(", ")}`,
-        metadata: { brief: { boundary, gaps: evaluation.gaps } },
-      })
+      if (!session || session.parentID) return open
+      const decision = decide(yield* store.context(sessionID))
+      if (decision.verdict)
+        yield* bus.publish(SessionEvent.Synthetic, {
+          sessionID,
+          text: render(decision.verdict.evaluation, decision.verdict.boundary),
+          description: decision.verdict.evaluation.complete
+            ? "Estructura de la sesión completa"
+            : `Estructura de la sesión incompleta: ${decision.verdict.evaluation.gaps.map((gap) => gap.title).join(", ")}`,
+          metadata: { brief: { boundary: decision.verdict.boundary, gaps: decision.verdict.evaluation.gaps } },
+        })
+      return decision.gate
     })
 
     return Service.of({ apply })
   }),
 )
 
+const open: Gate = "open"
+
 /**
- * The model-visible history opens a new context when nothing has been answered in it yet. A compaction
- * the user asked for starts a cleared one; an automatic compaction continues the same work and is skipped.
+ * Where the gate stands, and the verdict to record when user input arrived since the last one. The
+ * last recorded verdict stands while no new user input follows it, so retries and plugin-admitted
+ * input never repeat it. Once a verdict found the brief complete, later prompts pass unevaluated.
+ */
+function decide(messages: ReadonlyArray<SessionMessage.Info>): {
+  readonly gate: Gate
+  readonly verdict?: { readonly boundary: Boundary; readonly evaluation: Evaluation }
+} {
+  const boundary = boundaryOf(messages)
+  if (!boundary) return { gate: "open" }
+  const index = messages.findLastIndex(isBrief)
+  const previous = index === -1 ? undefined : Option.getOrUndefined(decodeMetadata(messages[index].metadata))?.brief
+  // A Session answered before the rule reached it keeps working until its next new or cleared context.
+  if (!previous && messages.some((message) => message.type === "assistant")) return { gate: "open" }
+  if (!messages.slice(index + 1).some((message) => message.type === "user"))
+    return { gate: previous === undefined || previous.gaps.length === 0 ? "open" : "closed" }
+  const evaluation = evaluate(...messages.flatMap((message) => (message.type === "user" ? [message.text] : [])))
+  if (evaluation.complete && previous?.gaps.length === 0) return { gate: "open" }
+  return { gate: evaluation.complete ? "open" : "closed", verdict: { boundary, evaluation } }
+}
+
+/**
+ * The model-visible history is a Session's own context, or the one a compaction the user asked for
+ * started. An automatic compaction continues the same work, so its context is never gated.
  */
 function boundaryOf(messages: ReadonlyArray<SessionMessage.Info>): Boundary | undefined {
   if (!messages.some((message) => message.type === "user")) return
-  if (messages.some((message) => message.type === "assistant" || isBrief(message))) return
   const compaction = messages.find((message) => message.type === "compaction")
   if (!compaction) return "new"
   return compaction.reason === "manual" ? "cleared" : undefined

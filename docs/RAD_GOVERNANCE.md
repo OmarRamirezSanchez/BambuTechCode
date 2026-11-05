@@ -52,7 +52,7 @@ Cada runtime gobernado arranca con `experimental.session_brief` activo. Al prime
 ## Criterios de Aceptación :
 ```
 
-Si falta una sección o solo contiene el comentario de plantilla, el modelo no inicia la tarea: indica qué reforzar, sugiere un prompt completo con esa estructura y ofrece una entrevista breve para profundizar en contexto y objetivos. Si las cuatro secciones están presentes, verifica que sean suficientes y continúa. Los prompts posteriores de la misma sesión, las compactaciones automáticas y las sesiones de subagentes no se evalúan. La regla vive en `packages/core/src/session/brief.ts`; fuera del runtime gobernado se activa con `"experimental": { "session_brief": true }` en la configuración.
+Mientras falte una sección, o solo contenga el comentario de plantilla, la sesión queda cerrada: cada paso corre con las herramientas desactivadas y el modelo solo indica qué reforzar, sugiere un prompt completo con esa estructura o conduce una entrevista breve que termina en un prompt para que el usuario lo envíe. Las secciones pueden llegar en varios mensajes. La compuerta no se puede omitir desde el chat; se abre únicamente cuando los mensajes del usuario reúnen las cuatro secciones, y entonces el modelo verifica que sean suficientes y continúa. Las sesiones que ya tenían respuestas antes de activar la regla, las compactaciones automáticas y las sesiones de subagentes no se bloquean. La regla vive en `packages/core/src/session/brief.ts`; fuera del runtime gobernado se activa con `"experimental": { "session_brief": true }` en la configuración.
 
 ## Pruebas
 

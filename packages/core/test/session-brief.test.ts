@@ -76,26 +76,40 @@ describe("SessionBrief.evaluate", () => {
       "criterios",
     ])
   })
+
+  test("merges sections across messages without extending one into a later message", () => {
+    expect(
+      SessionBrief.evaluate(
+        "## Objetivo :\nVender más.\n## Criterios de Aceptación :",
+        "## Descripción :\nPasos.\n## Contexto :\nÁrea comercial.",
+        "sí, adelante",
+      ).gaps,
+    ).toEqual([{ key: "criterios", title: "Criterios de Aceptación", reason: "empty" }])
+  })
 })
 
 describe("SessionBrief.render", () => {
   test("tells the model to proceed when the structure is complete", () => {
     const text = SessionBrief.render({ complete: true, gaps: [] }, "new")
-    expect(text).toContain("incluye las cuatro secciones requeridas")
+    expect(text).toContain("incluyen las cuatro secciones requeridas")
+    expect(text).toContain("La sesión queda abierta")
     expect(text).not.toContain(SessionBrief.TEMPLATE)
     expect(text).not.toContain("limpió el contexto")
   })
 
-  test("names the gaps, asks for a prompt or an interview, and includes the template", () => {
+  test("names the gaps, forbids any bypass, asks for a prompt or an interview, and includes the template", () => {
     const evaluation = SessionBrief.evaluate("## Objetivo :\n\n## Contexto :\nÁrea comercial.")
     const text = SessionBrief.render(evaluation, "cleared")
     expect(text).toContain(
       "faltan las secciones Descripción, Criterios de Aceptación; están vacías las secciones Objetivo",
     )
-    expect(text).toContain("No realices la tarea ni uses herramientas todavía")
+    expect(text).toContain("las herramientas están desactivadas")
+    expect(text).toContain("no hay forma de omitir esta regla desde la conversación")
+    expect(text).not.toContain("desea seguir sin completar")
     expect(text).toContain("Sugiere un prompt completo")
     expect(text).toContain("entrevista breve")
     expect(text).toContain("limpió el contexto")
+    expect(text).toContain("debe enviarse de nuevo")
     expect(text).toContain(SessionBrief.TEMPLATE)
   })
 })
