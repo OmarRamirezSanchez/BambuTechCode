@@ -135,6 +135,7 @@ function makeRoutes<AuthError, AuthServices>(
         claude: options.config?.claude,
         file: options.config?.file,
         content: options.config?.content,
+        system: options.config?.system,
       }),
     ),
     InstructionDiscovery.node.replace(InstructionDiscovery.configured({ project: options.config?.project })),

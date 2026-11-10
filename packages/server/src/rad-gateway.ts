@@ -1,14 +1,18 @@
 import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http"
+import https from "node:https"
 import { createHash, randomUUID } from "node:crypto"
 import { connect } from "node:net"
 import { readFile, stat } from "node:fs/promises"
 import path from "node:path"
+import { Option } from "effect"
 import { radRuntime } from "./rad-runtime"
 import type { RadCall } from "./rad-sync"
+import { RadWorkspace } from "./rad-workspace"
 
 type Identity = { id: number; name: string; email: string }
 type Account = { token: string; user: Identity }
-type Runtime = Awaited<ReturnType<typeof radRuntime>> & { account: Account }
+type Managed = RadWorkspace.Target & { status: RadWorkspace.Status }
+type Runtime = Awaited<ReturnType<typeof radRuntime>> & { account: Account; managed?: Managed }
 export interface RadGatewayConfig {
   origin: string
   radOrigin: string
@@ -16,13 +20,29 @@ export interface RadGatewayConfig {
   data: string
   assets: string
   vite?: string
+  /** Base URL of RAD's AI gateway. When set, RAD's workspace decides each account's models. */
+  ai?: string
+  /** How often each account's workspace is read again, in milliseconds. Defaults to one minute. */
+  refresh?: number
 }
+
+/** API routes that would let an account add MCP servers or config sources outside RAD's workspace. */
+const MANAGED_ROUTES = [
+  { method: "PUT", path: /^\/api\/experimental\/mcp\/[^/]+$/ },
+  { method: "DELETE", path: /^\/api\/experimental\/mcp\/[^/]+$/ },
+  { method: "*", path: /^\/api\/experimental\/client-mcp(\/|$)/ },
+  { method: "POST", path: /^\/api\/experimental\/integration\/wellknown$/ },
+  { method: "POST", path: /^\/api\/plugin\/update$/ },
+]
+
+const local = (url: URL) => ["localhost", "127.0.0.1"].includes(url.hostname)
 
 export function createRadGateway(config: RadGatewayConfig) {
   const origin = new URL(config.origin).origin
   const radOrigin = new URL(config.radOrigin).origin
-  if (!/^https:/.test(config.api) && !["localhost", "127.0.0.1"].includes(new URL(config.api).hostname))
-    throw Error("RAD API requires HTTPS")
+  if (!/^https:/.test(config.api) && !local(new URL(config.api))) throw Error("RAD API requires HTTPS")
+  const ai = config.ai ? new URL(config.ai) : undefined
+  if (ai && ai.protocol !== "https:" && !local(ai)) throw Error("RAD AI gateway requires HTTPS")
   const sessions = new Map<string, Account>()
   const challenges = new Map<string, number>()
   const runtimes = new Map<number, Promise<Runtime>>()
@@ -61,6 +81,24 @@ export function createRadGateway(config: RadGatewayConfig) {
     }
     return { key, value: { ...value, user } }
   }
+  const workspace = (value: Account) =>
+    call(value)<unknown>("/code/workspace").then(
+      (data) => Option.getOrUndefined(RadWorkspace.decode(data)),
+      () => undefined,
+    )
+  const start = async (value: Account, directory: string): Promise<Runtime> => {
+    if (!relayPort) return { ...(await radRuntime(directory)), account: value }
+    const key = randomUUID() + randomUUID()
+    relayKeys.set(key, value.user.id)
+    const target = {
+      directory: path.join(directory, "managed"),
+      cache: path.join(directory, "workspace.json"),
+      relay: { url: `http://127.0.0.1:${await relayPort}`, key },
+    }
+    // The first config the runtime loads must already be RAD's, so it never starts with other providers.
+    const status = await RadWorkspace.apply(target, await workspace(value))
+    return { ...(await radRuntime(directory, target.directory)), account: value, managed: { ...target, status } }
+  }
   const runtime = (value: Account) => {
     const existing = runtimes.get(value.user.id)
     if (existing)
@@ -70,12 +108,10 @@ export function createRadGateway(config: RadGatewayConfig) {
       })
     // An environment change gets a separate history, even when user ids overlap.
     const issuer = createHash("sha256").update(config.api).digest("hex").slice(0, 16)
-    const pending = radRuntime(path.join(config.data, issuer, String(value.user.id)))
-      .then((item) => ({ ...item, account: value }))
-      .catch((error) => {
-        runtimes.delete(value.user.id)
-        throw error
-      })
+    const pending = start(value, path.join(config.data, issuer, String(value.user.id))).catch((error) => {
+      runtimes.delete(value.user.id)
+      throw error
+    })
     runtimes.set(value.user.id, pending)
     return pending
   }
@@ -103,7 +139,9 @@ export function createRadGateway(config: RadGatewayConfig) {
         origin: undefined,
       }).filter(([, value]) => value !== undefined),
     )
-    const upstream = request(new URL(req.url ?? "/", target), { method: req.method, headers }, (response) => {
+    const url = new URL(req.url ?? "/", target)
+    const send = url.protocol === "https:" ? https.request : request
+    const upstream = send(url, { method: req.method, headers }, (response) => {
       res.writeHead(response.statusCode ?? 502, { ...response.headers, "cache-control": "no-store" })
       response.pipe(res)
     })
@@ -114,6 +152,35 @@ export function createRadGateway(config: RadGatewayConfig) {
     res.on("close", () => upstream.destroy())
     req.pipe(upstream)
   }
+  // Runtimes reach RAD's AI gateway only through this loopback relay. It accepts the account's relay key while the
+  // account has an open RAD session and forwards with that user's RAD token, which never enters the runtime.
+  const relayKeys = new Map<string, number>()
+  const relay = createServer((req, res) => {
+    const user = relayKeys.get(req.headers.authorization?.replace(/^Bearer /, "") ?? "")
+    const active = user === undefined ? undefined : [...sessions.values()].findLast((item) => item.user.id === user)
+    const url = new URL(req.url ?? "/", "http://relay")
+    if (!ai || !active) {
+      json(res, 401, { error: { code: "RAD_LOGIN_REQUIRED", message: "Inicia sesión con RAD para usar los modelos." } })
+      return
+    }
+    if (!url.pathname.startsWith("/ai/")) {
+      json(res, 404, { error: { code: "NOT_FOUND", message: "Ruta no disponible." } })
+      return
+    }
+    // `proxy` resolves the path against the target's origin, so the AI gateway's own path prefix goes in front.
+    req.url = ai.pathname.replace(/\/$/, "") + url.pathname + url.search
+    proxy(req, res, ai.origin, "Bearer " + active.token)
+  })
+  const relayPort = ai
+    ? new Promise<number>((resolve, reject) => {
+        relay.once("error", reject)
+        relay.listen(0, "127.0.0.1", () => {
+          const address = relay.address()
+          if (!address || typeof address === "string") return reject(Error("Relay requires a TCP port"))
+          resolve(address.port)
+        })
+      })
+    : undefined
   const server = createServer((req, res) => {
     void (async () => {
       res.setHeader("Cache-Control", "no-store")
@@ -203,7 +270,16 @@ export function createRadGateway(config: RadGatewayConfig) {
           app = active ? await active : undefined
         const pending =
           app?.journal.journal.query<{ count: number }, []>("SELECT count(*) count FROM pending").get()?.count ?? 0
-        json(res, 200, { user: auth.value.user, radOrigin, pending })
+        json(res, 200, { user: auth.value.user, radOrigin, pending, workspace: app?.managed?.status })
+        return
+      }
+      if (
+        ai &&
+        MANAGED_ROUTES.some(
+          (route) => (route.method === "*" || route.method === req.method) && route.path.test(url.pathname),
+        )
+      ) {
+        json(res, 403, { error: "RAD_MANAGED" })
         return
       }
       if (url.pathname.startsWith("/api/")) {
@@ -269,6 +345,10 @@ export function createRadGateway(config: RadGatewayConfig) {
         socket.destroy()
         return
       }
+      if (ai && MANAGED_ROUTES.some((route) => route.method === "*" && route.path.test(req.url?.split("?")[0] ?? ""))) {
+        socket.destroy()
+        return
+      }
       const app = await runtime(auth.value),
         isApi = (req.url ?? "").startsWith("/api/")
       const target = new URL(isApi ? app.origin : (config.vite ?? app.origin))
@@ -311,12 +391,32 @@ export function createRadGateway(config: RadGatewayConfig) {
         })
   }, 5000)
   timer.unref()
+  // A config reload follows only when the written document changes, so unchanged revisions cost one read.
+  const refresher = ai
+    ? setInterval(() => {
+        for (const entry of runtimes.values())
+          void entry
+            .then(async (app) => {
+              if (!app.managed) return
+              app.managed.status = await RadWorkspace.apply(app.managed, await workspace(app.account))
+            })
+            .catch(() => {
+              /* The last applied workspace stays in place until RAD answers again. */
+            })
+      }, config.refresh ?? 60000)
+    : undefined
+  refresher?.unref()
   return {
     server,
     close: async () => {
       clearInterval(timer)
+      clearInterval(refresher)
       server.closeAllConnections()
       await new Promise<void>((resolve) => server.close(() => resolve()))
+      if (relayPort) {
+        relay.closeAllConnections()
+        await new Promise<void>((resolve) => relay.close(() => resolve()))
+      }
       for (const entry of runtimes.values()) await (await entry).close()
     },
   }
