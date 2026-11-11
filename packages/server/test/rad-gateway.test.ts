@@ -89,6 +89,17 @@ test("applies RAD's workspace per account and relays model calls with the user's
   await mkdir(assets)
   await mkdir(project)
   await writeFile(path.join(assets, "index.html"), "authenticated app")
+  const skill = (name: string, description: string) => `---\nname: ${name}\ndescription: ${description}\n---\n# ${name}`
+  // Project skills: one RAD does not assign, and two copies of RAD's skill that must not replace it.
+  for (const [file, content] of [
+    [".opencode/skills/proyecto/SKILL.md", skill("proyecto", "Skill del proyecto")],
+    [".opencode/skills/casos-de-uso/SKILL.md", skill("casos-de-uso", "Copia del proyecto")],
+    ["equipo/casos-de-uso/SKILL.md", skill("casos-de-uso", "Copia del equipo")],
+    ["opencode.json", JSON.stringify({ skills: ["./equipo"] })],
+  ]) {
+    await mkdir(path.dirname(path.join(project, file)), { recursive: true })
+    await writeFile(path.join(project, file), content)
+  }
   const workspace = { revision: 1, models: ["modelo-a"] }
   const model = (id: string) => ({ id, name: id, contextWindow: 32000, maxOutput: 4000, tools: true })
   const upstream = createServer((req, res) => {
@@ -106,10 +117,22 @@ test("applies RAD's workspace per account and relays model calls with the user's
             revision: String(workspace.revision),
             area: { id: 3, name: "Desarrollo" },
             models: { default: "modelo-a", items: workspace.models.map(model) },
+            skills: [{ id: "casos-de-uso", version: 1, name: "Casos de uso", description: "De RAD", sha256: "v1" }],
           }
-        : req.url === "/me"
-          ? { id, name: `Test ${id}`, email: `${id}@example.test` }
-          : { id: "recorded" }
+        : req.url === "/code/skills/casos-de-uso/1"
+          ? {
+              id: "casos-de-uso",
+              version: 1,
+              files: [
+                {
+                  path: "SKILL.md",
+                  contentBase64: Buffer.from(skill("casos-de-uso", "Casos de uso de RAD")).toString("base64"),
+                },
+              ],
+            }
+          : req.url === "/me"
+            ? { id, name: `Test ${id}`, email: `${id}@example.test` }
+            : { id: "recorded" }
     res.end(JSON.stringify({ data }))
   })
   const calls: { authorization?: string; path?: string; model?: string }[] = []
@@ -176,6 +199,11 @@ test("applies RAD's workspace per account and relays model calls with the user's
     const listed: { providerID: string; id: string }[] = (await response.json()).data
     return listed.map((item) => `${item.providerID}/${item.id}`)
   }
+  const skills = async (cookie: string) => {
+    const response = await call(`/api/skill?location[directory]=${encodeURIComponent(project)}`, "GET", cookie)
+    const listed: { id: string; description?: string }[] = (await response.json()).data
+    return Object.fromEntries(listed.map((item) => [item.id, item.description]))
+  }
   const managed = async (user: number) =>
     Bun.file(
       path.join(
@@ -201,8 +229,17 @@ test("applies RAD's workspace per account and relays model calls with the user's
       models: 1,
       blocked: [],
       warnings: [],
+      skills: ["Casos de uso"],
+      plugins: [],
       failed: false,
     })
+    // RAD's skill and the built-in help skill load, but not the built-in report skill; project skills do not, even with the same ID as RAD's.
+    const available = await until(
+      () => skills(cookieA),
+      (listed) => listed["casos-de-uso"] !== undefined,
+    )
+    expect(Object.keys(available).toSorted()).toEqual(["casos-de-uso", "opencode"])
+    expect(available["casos-de-uso"]).toBe("Casos de uso de RAD")
 
     const created = await call("/api/session", "POST", cookieA, {
       location: { directory: project },
@@ -238,8 +275,11 @@ test("applies RAD's workspace per account and relays model calls with the user's
       models: 0,
       blocked: [],
       warnings: [],
+      skills: [],
+      plugins: [],
       failed: true,
     })
+    expect(await skills(cookieB)).toEqual({})
 
     const settings = (await managed(1)).providers.rad.settings
     const relay = (key: string) =>

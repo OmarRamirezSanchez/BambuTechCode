@@ -681,6 +681,22 @@ to send. Sections may arrive across several prompts. The gate cannot be waived f
 complete, the model checks it is specific enough and continues. Sessions that were already answered before the
 setting was turned on, automatic compactions, and subagent sessions are not gated.
 
+### Managed plugins
+
+Set `managed_plugins` to `true` in a managed config document to make it the only source of plugins. Its `plugins`
+and the `plugin` and `plugins` directories next to it still load. Packages, plugin directories, and plugin removals
+from every other config source, including user and project config, are ignored. The highest-priority document that
+sets the flag decides, and managed settings outrank every other source. Defaults to `false`.
+
+```jsonc
+{
+  "experimental": {
+    "managed_plugins": true,
+  },
+  "plugins": ["opencode-acme-plugin@1.2.0"],
+}
+```
+
 ### Image generation
 
 Set `image_generate` to `true` to give agents the [`image_generate`](/tools#image-generate) tool for creating and

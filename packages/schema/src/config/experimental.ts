@@ -41,6 +41,10 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
     description:
       "Require the work-session brief (Objetivo, Descripción, Contexto, Criterios de Aceptación) in every new top-level session and again after the user compacts one. Until a prompt carries all four sections, each step runs without tools and the model only names what is missing, suggests a complete prompt, or interviews the user. Defaults to false.",
   }),
+  managed_plugins: Schema.Boolean.pipe(optional).annotate({
+    description:
+      "Load plugins only from the config document that turns this on and from the plugin directories next to it. Packages, plugin directories and plugin removals from every other config source, including project and user config, are ignored. Meant for managed config. Defaults to false.",
+  }),
   subagent_depth: NonNegativeInt.pipe(optional).annotate({
     description: "Maximum subagent nesting depth. Defaults to 1.",
   }),

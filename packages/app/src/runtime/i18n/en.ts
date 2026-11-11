@@ -20,6 +20,8 @@ export const dict = {
   "rad.review.requested": "Review requested",
   "rad.review.failed": "Could not request the review. Try again.",
   "rad.warnings.title": "Recent warnings",
+  "rad.skills": "Skills from RAD: {{skills}}",
+  "rad.plugins": "Plugins from RAD: {{plugins}}",
   "experiment.voiceCalls": "Voice calls",
   "voice.call": "Call",
   "voice.mute": "Mute",

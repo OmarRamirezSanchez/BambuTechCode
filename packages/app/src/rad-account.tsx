@@ -28,6 +28,10 @@ export function RadAccount() {
     notice?: Notice
     blocked: Blocked[]
     warnings: Warning[]
+    /** Names of RAD's skills installed for the account. */
+    skills: string[]
+    /** RAD's plugins, as `package@version`. */
+    plugins: string[]
     /** Review messages being written, by session. */
     drafts: Record<string, string>
     /** The notice or session whose last action failed. */
@@ -41,6 +45,8 @@ export function RadAccount() {
     stale: false,
     blocked: [],
     warnings: [],
+    skills: [],
+    plugins: [],
     drafts: {},
     failed: "",
   })
@@ -73,6 +79,8 @@ export function RadAccount() {
       notice: data.workspace?.notice,
       blocked: data.workspace?.blocked ?? [],
       warnings: data.workspace?.warnings ?? [],
+      skills: data.workspace?.skills ?? [],
+      plugins: data.workspace?.plugins ?? [],
     })
   }
 
@@ -117,6 +125,8 @@ export function RadAccount() {
     new Intl.NumberFormat(language.intl(), { style: "currency", currency: "USD" }).format(value)
 
   const date = (value: string) => new Date(value).toLocaleString(language.intl())
+
+  const list = (values: string[]) => new Intl.ListFormat(language.intl()).format(values)
 
   return (
     <Show when={state.name}>
@@ -165,6 +175,12 @@ export function RadAccount() {
                 </Show>
               </div>
             )}
+          </Show>
+          <Show when={state.skills.length > 0}>
+            <span>{language.t("rad.skills", { skills: list(state.skills) })}</span>
+          </Show>
+          <Show when={state.plugins.length > 0}>
+            <span>{language.t("rad.plugins", { plugins: list(state.plugins) })}</span>
           </Show>
           <Show when={state.blocked.length > 0}>
             <section class="flex flex-col gap-2">

@@ -522,6 +522,15 @@ function normalizeExperimental(
         )
         if (value !== undefined) result.session_brief = value
       }
+      if (own(experimental, "managed_plugins")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.managed_plugins,
+          experimental.managed_plugins,
+          ["experimental", "managed_plugins"],
+          diagnostics,
+        )
+        if (value !== undefined) result.managed_plugins = value
+      }
       if (own(experimental, "subagent_depth")) {
         const value = decodeEncoded(
           ConfigExperimental.Info.fields.subagent_depth,

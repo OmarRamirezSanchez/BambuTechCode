@@ -113,10 +113,14 @@ export function createRadGateway(config: RadGatewayConfig) {
       (data) => Option.getOrUndefined(RadWorkspace.decode(data)),
       () => undefined,
     )
+  const download =
+    (value: Account): RadWorkspace.Download =>
+    (id, version) =>
+      call(value)<unknown>(`/code/skills/${id}/${version}`)
   // A config reload follows only when the written document changes, so unchanged revisions cost one read.
   const reapply = async (app: Runtime) => {
     if (!app.managed) return
-    app.managed.status = await RadWorkspace.apply(app.managed, await workspace(app.account))
+    app.managed.status = await RadWorkspace.apply(app.managed, await workspace(app.account), download(app.account))
   }
   const start = async (value: Account, directory: string): Promise<Runtime> => {
     if (!relayPort) return { ...(await radRuntime(directory)), account: value }
@@ -126,9 +130,10 @@ export function createRadGateway(config: RadGatewayConfig) {
       directory: path.join(directory, "managed"),
       cache: path.join(directory, "workspace.json"),
       relay: { url: `http://127.0.0.1:${await relayPort}`, key },
+      skills: path.join(directory, "skills"),
     }
-    // The first config the runtime loads must already be RAD's, so it never starts with other providers.
-    const status = await RadWorkspace.apply(target, await workspace(value))
+    // The first config the runtime loads must already be RAD's, so it never starts with other providers or plugins.
+    const status = await RadWorkspace.apply(target, await workspace(value), download(value))
     return { ...(await radRuntime(directory, target.directory)), account: value, managed: { ...target, status } }
   }
   const runtime = (value: Account) => {
