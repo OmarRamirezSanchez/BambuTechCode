@@ -31,6 +31,8 @@ export const ServerOptions = Schema.Struct({
       claude: Schema.optional(Schema.Boolean),
       file: Schema.optional(Schema.String),
       content: Schema.optional(Schema.String),
+      /** Replaces the platform managed-config directory; its settings and policies outrank every other source. */
+      system: Schema.optional(Schema.String),
     }),
   ),
   windows: Schema.optional(

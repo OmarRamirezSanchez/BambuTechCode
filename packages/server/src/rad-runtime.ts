@@ -6,7 +6,8 @@ import { randomUUID } from "node:crypto"
 import { ServerProcess } from "./process"
 import { RadSync } from "./rad-sync"
 
-export async function radRuntime(directory: string) {
+/** `managed`, when set, is the account's managed-config directory written by the gateway from RAD's workspace. */
+export async function radRuntime(directory: string, managed?: string) {
   await mkdir(directory, { recursive: true })
   const journal = new RadSync(path.join(directory, "governance.sqlite"))
   const scope = Scope.makeUnsafe()
@@ -22,6 +23,8 @@ export async function radRuntime(directory: string) {
         config: {
           directory: path.join(directory, "config"),
           content: JSON.stringify({ experimental: { session_brief: true } }),
+          // RAD decides the account's models and tools, so the host's managed config and ~/.claude stay out.
+          ...(managed ? { system: managed, claude: false } : {}),
         },
       },
       undefined,

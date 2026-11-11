@@ -13,6 +13,8 @@ const gateway = createRadGateway({
   data: required("RAD_CODE_DATA"),
   assets: path.resolve(import.meta.dir, "../../app/dist"),
   vite: process.env.RAD_CODE_VITE,
+  ai: process.env.RAD_AI_API,
+  refresh: process.env.RAD_CODE_WORKSPACE_REFRESH ? Number(process.env.RAD_CODE_WORKSPACE_REFRESH) : undefined,
 })
 gateway.server.listen(Number(new URL(origin).port || 443), "127.0.0.1", () =>
   console.log(`BambuTechCode RAD: ${origin}`),
