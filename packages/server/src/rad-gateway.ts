@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { connect } from "node:net"
 import { readFile, stat } from "node:fs/promises"
 import path from "node:path"
-import { Option } from "effect"
+import { Option, Schema } from "effect"
 import { radRuntime } from "./rad-runtime"
 import type { RadCall } from "./rad-sync"
 import { RadWorkspace } from "./rad-workspace"
@@ -35,7 +35,27 @@ const MANAGED_ROUTES = [
   { method: "POST", path: /^\/api\/plugin\/update$/ },
 ]
 
+/** API routes that start model work in the session they name; RAD's blocked sessions answer 403 to them. */
+const WORK_ROUTES = [
+  // A fork would carry the blocked conversation into a new session.
+  { method: "POST", path: /^\/api\/session\/([^/]+)\/(?:prompt|command|synthetic|shell|compact|generate|fork)$/ },
+  { method: "POST", path: /^\/api\/experimental\/session\/([^/]+)\/skill$/ },
+  // Steering a queued input wakes the session.
+  { method: "PATCH", path: /^\/api\/session\/([^/]+)\/inbox\/[^/]+$/ },
+]
+
 const local = (url: URL) => ["localhost", "127.0.0.1"].includes(url.hostname)
+
+const failure = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }))
+
+class RadError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string | undefined,
+  ) {
+    super("RAD unavailable")
+  }
+}
 
 export function createRadGateway(config: RadGatewayConfig) {
   const origin = new URL(config.origin).origin
@@ -65,7 +85,14 @@ export function createRadGateway(config: RadGatewayConfig) {
         redirect: "error",
         signal: AbortSignal.timeout(15000),
       })
-      if (!response.ok) throw Object.assign(Error("RAD unavailable"), { status: response.status })
+      if (!response.ok)
+        throw new RadError(
+          response.status,
+          await response.json().then(
+            (data) => Option.getOrUndefined(failure(data))?.code,
+            () => undefined,
+          ),
+        )
       return ((await response.json()) as { data: T }).data
     }
   const account = async (req: IncomingMessage) => {
@@ -86,6 +113,11 @@ export function createRadGateway(config: RadGatewayConfig) {
       (data) => Option.getOrUndefined(RadWorkspace.decode(data)),
       () => undefined,
     )
+  // A config reload follows only when the written document changes, so unchanged revisions cost one read.
+  const reapply = async (app: Runtime) => {
+    if (!app.managed) return
+    app.managed.status = await RadWorkspace.apply(app.managed, await workspace(app.account))
+  }
   const start = async (value: Account, directory: string): Promise<Runtime> => {
     if (!relayPort) return { ...(await radRuntime(directory)), account: value }
     const key = randomUUID() + randomUUID()
@@ -129,7 +161,32 @@ export function createRadGateway(config: RadGatewayConfig) {
     }
     return JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
   }
-  const proxy = (req: IncomingMessage, res: ServerResponse, target: string, authorization?: string) => {
+  // Sends one of the user's governance actions to RAD and reads the workspace again so `/me` reflects it. RAD's
+  // request errors keep RAD's code; anything else reads as unavailable, so RAD's body and the token never surface.
+  const forward = async (res: ServerResponse, value: Account, endpoint: string, input: unknown) => {
+    const result = await call(value)<unknown>(endpoint, input).then(
+      (data) => ({ status: 200, body: data }),
+      (error: unknown) =>
+        error instanceof RadError && [400, 404, 409].includes(error.status)
+          ? { status: error.status, body: { error: error.code ?? "RAD_REJECTED" } }
+          : { status: 503, body: { error: "RAD_UNAVAILABLE" } },
+    )
+    if (result.status === 200)
+      await runtimes
+        .get(value.user.id)
+        ?.then(reapply)
+        .catch(() => {
+          /* The next refresh reads the workspace again. */
+        })
+    json(res, result.status, result.body)
+  }
+  const proxy = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    target: string,
+    authorization?: string,
+    observe?: (response: IncomingMessage) => void,
+  ) => {
     const headers = Object.fromEntries(
       Object.entries({
         ...req.headers,
@@ -142,6 +199,7 @@ export function createRadGateway(config: RadGatewayConfig) {
     const url = new URL(req.url ?? "/", target)
     const send = url.protocol === "https:" ? https.request : request
     const upstream = send(url, { method: req.method, headers }, (response) => {
+      observe?.(response)
       res.writeHead(response.statusCode ?? 502, { ...response.headers, "cache-control": "no-store" })
       response.pipe(res)
     })
@@ -159,7 +217,7 @@ export function createRadGateway(config: RadGatewayConfig) {
     const user = relayKeys.get(req.headers.authorization?.replace(/^Bearer /, "") ?? "")
     const active = user === undefined ? undefined : [...sessions.values()].findLast((item) => item.user.id === user)
     const url = new URL(req.url ?? "/", "http://relay")
-    if (!ai || !active) {
+    if (!ai || !active || user === undefined) {
       json(res, 401, { error: { code: "RAD_LOGIN_REQUIRED", message: "Inicia sesión con RAD para usar los modelos." } })
       return
     }
@@ -169,7 +227,23 @@ export function createRadGateway(config: RadGatewayConfig) {
     }
     // `proxy` resolves the path against the target's origin, so the AI gateway's own path prefix goes in front.
     req.url = ai.pathname.replace(/\/$/, "") + url.pathname + url.search
-    proxy(req, res, ai.origin, "Bearer " + active.token)
+    // RAD names the session it blocked; prompts to it stop here before the next workspace refresh, which then
+    // brings RAD's own record. The response itself passes through unchanged.
+    proxy(req, res, ai.origin, "Bearer " + active.token, (response) => {
+      const session = response.headers["x-rad-blocked-session"]
+      if (response.statusCode !== 403 || typeof session !== "string") return
+      void runtimes
+        .get(user)
+        ?.then((app) => {
+          if (!app.managed || app.managed.status.blocked.some((item) => item.session === session)) return
+          const blocked = { session, policy: "", at: new Date().toISOString(), reviewRequested: false }
+          app.managed.status = { ...app.managed.status, blocked: [...app.managed.status.blocked, blocked] }
+          return reapply(app)
+        })
+        .catch(() => {
+          /* The next refresh reads RAD's blocks again. */
+        })
+    })
   })
   const relayPort = ai
     ? new Promise<number>((resolve, reject) => {
@@ -273,6 +347,26 @@ export function createRadGateway(config: RadGatewayConfig) {
         json(res, 200, { user: auth.value.user, radOrigin, pending, workspace: app?.managed?.status })
         return
       }
+      if (url.pathname === prefix + "/notice" && req.method === "POST") {
+        const input = await body(req)
+        if (!Number.isInteger(input.version)) {
+          json(res, 400, { error: "INVALID_REQUEST" })
+          return
+        }
+        await forward(res, auth.value, "/code/notice", { version: input.version })
+        return
+      }
+      const review = /^\/api\/experimental\/rad\/sessions\/([^/]+)\/review$/.exec(url.pathname)
+      if (review && req.method === "POST") {
+        const input = await body(req)
+        const message = input.message ?? ""
+        if (!/^ses[\w-]{1,128}$/.test(review[1]) || typeof message !== "string" || message.length > 500) {
+          json(res, 400, { error: "INVALID_REQUEST" })
+          return
+        }
+        await forward(res, auth.value, `/code/sessions/${review[1]}/review`, { message })
+        return
+      }
       if (
         ai &&
         MANAGED_ROUTES.some(
@@ -284,6 +378,14 @@ export function createRadGateway(config: RadGatewayConfig) {
       }
       if (url.pathname.startsWith("/api/")) {
         const app = await runtime(auth.value)
+        const work = WORK_ROUTES.filter((route) => route.method === req.method)
+          .map((route) => route.path.exec(url.pathname)?.[1])
+          .find((id) => id !== undefined)
+        const blocked = work && app.managed?.status.blocked.find((item) => item.session === decodeURIComponent(work))
+        if (blocked) {
+          json(res, 403, { error: "RAD_SESSION_BLOCKED", policy: blocked.policy })
+          return
+        }
         const active = sockets.get(auth.key) ?? new Set()
         active.add(res)
         sockets.set(auth.key, active)
@@ -391,18 +493,12 @@ export function createRadGateway(config: RadGatewayConfig) {
         })
   }, 5000)
   timer.unref()
-  // A config reload follows only when the written document changes, so unchanged revisions cost one read.
   const refresher = ai
     ? setInterval(() => {
         for (const entry of runtimes.values())
-          void entry
-            .then(async (app) => {
-              if (!app.managed) return
-              app.managed.status = await RadWorkspace.apply(app.managed, await workspace(app.account))
-            })
-            .catch(() => {
-              /* The last applied workspace stays in place until RAD answers again. */
-            })
+          void entry.then(reapply).catch(() => {
+            /* The last applied workspace stays in place until RAD answers again. */
+          })
       }, config.refresh ?? 60000)
     : undefined
   refresher?.unref()

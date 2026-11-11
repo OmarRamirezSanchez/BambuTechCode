@@ -2,7 +2,7 @@ export * as RadWorkspace from "./rad-workspace"
 
 import { mkdir, rename, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { Option, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 
 /** Model IDs become config keys and `rad/<id>` references, so they stay within URL-safe characters. */
 const ModelID = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/))
@@ -25,6 +25,19 @@ const Budget = Schema.Struct({
   resetsAt: Schema.String,
 })
 
+/** The supervision notice each person accepts before RAD's AI gateway takes their calls. */
+const Notice = Schema.Struct({ version: Schema.Int, text: Schema.String, accepted: Schema.Boolean })
+
+/** An active block; `session` is the BambuTechCode session ID. */
+const Blocked = Schema.Struct({
+  session: Schema.String,
+  policy: Schema.String,
+  at: Schema.String,
+  reviewRequested: Schema.Boolean,
+})
+
+const Warning = Schema.Struct({ session: Schema.NullOr(Schema.String), policy: Schema.String, at: Schema.String })
+
 /** The part of RAD's `GET /code/workspace` this phase applies; skills, plugins and MCP arrive in later phases. */
 export const Workspace = Schema.Struct({
   revision: Schema.String,
@@ -34,6 +47,10 @@ export const Workspace = Schema.Struct({
     default: Schema.optional(ModelID),
     items: Schema.Array(Model),
   }),
+  notice: Schema.optional(Notice),
+  // A RAD without usage policies omits both lists.
+  blocked: Schema.Array(Blocked).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  warnings: Schema.Array(Warning).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
 })
 export type Workspace = typeof Workspace.Type
 
@@ -50,6 +67,9 @@ export interface Status {
   readonly area?: Workspace["area"]
   readonly budget?: Workspace["budget"]
   readonly models: number
+  readonly notice?: Workspace["notice"]
+  readonly blocked: Workspace["blocked"]
+  readonly warnings: Workspace["warnings"]
   readonly failed: boolean
 }
 
@@ -59,6 +79,9 @@ export function status(workspace: Workspace): Status {
     area: workspace.area,
     budget: workspace.budget,
     models: workspace.models.items.length,
+    notice: workspace.notice,
+    blocked: workspace.blocked,
+    warnings: workspace.warnings,
     failed: false,
   }
 }
@@ -143,5 +166,5 @@ export async function apply(target: Target, fresh: Workspace | undefined): Promi
         () => undefined,
       ))
   await write(target.directory, managedConfig(workspace, target.relay))
-  return { ...(workspace ? status(workspace) : { models: 0 }), failed: fresh === undefined }
+  return { ...(workspace ? status(workspace) : { models: 0, blocked: [], warnings: [] }), failed: fresh === undefined }
 }

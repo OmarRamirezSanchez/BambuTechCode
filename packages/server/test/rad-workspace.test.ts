@@ -46,6 +46,31 @@ describe("RadWorkspace.decode", () => {
       ),
     ).toBe(true)
   })
+
+  test("reads usage policies, and an older RAD without them has no blocks or warnings", () => {
+    expect(workspace).toMatchObject({ blocked: [], warnings: [] })
+    expect(workspace.notice).toBeUndefined()
+    const supervised = {
+      ...sample,
+      notice: { version: 2, text: "Tus conversaciones se supervisan.", accepted: false },
+      blocked: [{ session: "ses_a", policy: "Uso personal", at: "2026-11-10T10:00:00Z", reviewRequested: true }],
+      warnings: [
+        { session: null, policy: "Se ocultó: Llave de acceso de AWS", at: "2026-11-09T10:00:00Z" },
+        { session: "ses_b", policy: "Exposición de información", at: "2026-11-09T11:00:00Z" },
+      ],
+    }
+    expect(RadWorkspace.status(Option.getOrThrow(RadWorkspace.decode(supervised)))).toMatchObject({
+      notice: supervised.notice,
+      blocked: supervised.blocked,
+      warnings: supervised.warnings,
+    })
+    for (const invalid of [
+      { blocked: [{ ...supervised.blocked[0], session: 1 }] },
+      { warnings: [{ policy: "Sin fecha" }] },
+      { notice: { version: "2", text: "", accepted: false } },
+    ])
+      expect(Option.isNone(RadWorkspace.decode({ ...supervised, ...invalid }))).toBe(true)
+  })
 })
 
 describe("RadWorkspace.managedConfig", () => {
@@ -106,6 +131,8 @@ describe("RadWorkspace.apply", () => {
       area: sample.area,
       budget: sample.budget,
       models: 2,
+      blocked: [],
+      warnings: [],
       failed: false,
     })
     expect(await RadWorkspace.write(target.directory, RadWorkspace.managedConfig(workspace, relay))).toBe(false)
@@ -122,7 +149,7 @@ describe("RadWorkspace.apply", () => {
       directory: path.join(directory.path, "otra"),
       cache: path.join(directory.path, "nada.json"),
     }
-    expect(await RadWorkspace.apply(empty, undefined)).toEqual({ models: 0, failed: true })
+    expect(await RadWorkspace.apply(empty, undefined)).toEqual({ models: 0, blocked: [], warnings: [], failed: true })
     expect(await Bun.file(path.join(empty.directory, "opencode.json")).json()).toEqual(
       RadWorkspace.managedConfig(undefined, relay),
     )
