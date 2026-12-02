@@ -2451,6 +2451,7 @@ export type ConfigEntry =
           image_generate?: boolean | { model?: string | { providerID: string; model: string; variant?: string } }
           schedules?: boolean
           session_brief?: boolean
+          managed_plugins?: boolean
           subagent_depth?: number
           location_idle_timeout?: string | false
           policies?: Array<{

@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto"
 import { ServerProcess } from "./process"
 import { RadSync } from "./rad-sync"
 
-export async function radRuntime(directory: string, options: { governed?: boolean } = {}) {
+export async function radRuntime(directory: string, options: { governed?: boolean; managed?: string } = {}) {
   await mkdir(directory, { recursive: true })
   const journal = new RadSync(path.join(directory, "governance.sqlite"))
   const scope = Scope.makeUnsafe()
@@ -33,6 +33,8 @@ export async function radRuntime(directory: string, options: { governed?: boolea
                 }
               : {}),
           }),
+          // The workspace document replaces host-managed config and excludes Claude's config.
+          ...(options.managed ? { system: options.managed, claude: false } : {}),
         },
       },
       undefined,

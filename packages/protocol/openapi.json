@@ -16299,6 +16299,9 @@
               "session_brief": {
                 "type": "boolean"
               },
+              "managed_plugins": {
+                "type": "boolean"
+              },
               "subagent_depth": {
                 "type": "integer",
                 "minimum": 0,

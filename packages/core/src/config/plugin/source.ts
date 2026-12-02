@@ -124,15 +124,18 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
   location: Location.Interface,
   entries: readonly Entry[],
 ) {
+  // With `experimental.managed_plugins`, only the owning document's plugins and the plugin directories next to it load.
+  const owner = managed(entries)
+  const home = owner?.path && path.dirname(owner.path)
   const discovered = yield* Effect.forEach(
-    entries.filter((entry): entry is Directory => entry.type === "directory"),
+    entries.filter((entry): entry is Directory => entry.type === "directory" && (!owner || entry.path === home)),
     (entry) =>
       PluginSourceDirectory.discover(fs, entry.path).pipe(
         Effect.map((targets) => targets.map((target): Operation => ({ type: "add", target, options: {} }))),
       ),
   ).pipe(Effect.map((items) => items.flat()))
   const configured = entries
-    .filter((entry): entry is Document => entry.type === "document")
+    .filter((entry): entry is Document => entry.type === "document" && (!owner || entry === owner))
     .flatMap((entry) =>
       (entry.info.plugins ?? []).map(parse).map((operation) => {
         if (operation.type === "remove") return operation
@@ -189,6 +192,17 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
     }),
   ).pipe(Effect.map((operations) => operations.flat()))
 })
+
+/**
+ * The document that owns plugin loading through `experimental.managed_plugins`. The highest-priority document that
+ * sets the flag decides, which for managed config is the managed document, since managed settings load last.
+ */
+function managed(entries: readonly Entry[]) {
+  const document = entries.findLast(
+    (entry): entry is Document => entry.type === "document" && entry.info.experimental?.managed_plugins !== undefined,
+  )
+  return document?.info.experimental?.managed_plugins === true ? document : undefined
+}
 
 function isPluginSource(entries: readonly Entry[], file: string) {
   return entries.some(

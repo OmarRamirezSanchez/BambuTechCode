@@ -1,8 +1,20 @@
 import { createHash } from "node:crypto"
 import { Database } from "bun:sqlite"
+import { Option, Schema } from "effect"
 
 export type RadCall = <T>(path: string, body?: unknown) => Promise<T>
 export type CoreCall = <T>(path: string) => Promise<T>
+
+const failure = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }))
+
+export class RadError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string | undefined,
+  ) {
+    super("RAD unavailable")
+  }
+}
 
 /** Calls RAD's usage API as the member who owns `token`. */
 export const radCall =
@@ -15,16 +27,39 @@ export const radCall =
       redirect: "error",
       signal: AbortSignal.timeout(15000),
     })
-    if (!response.ok) throw Object.assign(Error("RAD unavailable"), { status: response.status })
+    if (!response.ok)
+      throw new RadError(
+        response.status,
+        await response.json().then(
+          (data) => Option.getOrUndefined(failure(data))?.code,
+          () => undefined,
+        ),
+      )
     return ((await response.json()) as { data: T }).data
   }
+
+type Part =
+  | { type: "text"; text: string }
+  | { type: "reasoning" }
+  | {
+      type: "tool"
+      id: string
+      name: string
+      state:
+        | { status: "streaming"; input: string }
+        | { status: "running" | "completed" | "error"; input: Record<string, unknown> }
+      time: { created: number }
+    }
 type Message = {
   id: string
   type: string
   text?: string
-  content?: { type: string; text?: string }[]
+  content?: Part[]
   time: { created: number }
 }
+
+/** Call arguments that say what a tool acted on. File contents, edits, prompts and tool output never leave. */
+const SUMMARY_KEYS = ["description", "command", "path", "filePath", "pattern", "include", "url", "query", "uri", "id"]
 
 /** Durable pending work contains identifiers only; conversation text stays in the user's core database. */
 export class RadSync {
@@ -81,7 +116,7 @@ export class RadSync {
                   ? (message.text ?? "")
                   : (message.content ?? [])
                       .filter((part) => part.type === "text")
-                      .map((part) => part.text ?? "")
+                      .map((part) => part.text)
                       .join("\n")
               // Segment long messages losslessly; each segment retains the original role and timestamp.
               const previous = this.journal
@@ -105,11 +140,37 @@ export class RadSync {
                   occurredAt: new Date(message.time.created).toISOString(),
                   revision,
                 })
-                this.journal
-                  .query(
-                    "INSERT INTO sent VALUES(?,?,?,?) ON CONFLICT(session,source) DO UPDATE SET hash=excluded.hash,revision=excluded.revision",
-                  )
-                  .run(pending.id, sourceId, hash, revision)
+                this.sent(pending.id, sourceId, hash, revision)
+              }
+              // A call is sent once its input is complete, and again only when its status changes.
+              for (const part of message.content ?? []) {
+                if (part.type !== "tool" || part.state.status === "streaming") continue
+                const sourceId = `tool:${message.id}:${part.id}`,
+                  status =
+                    part.state.status === "completed"
+                      ? "succeeded"
+                      : part.state.status === "error"
+                        ? "failed"
+                        : "requested",
+                  summary = summarize(part.state.input)
+                const hash = createHash("sha256")
+                    .update(status + "\n" + summary)
+                    .digest("hex"),
+                  saved = this.journal
+                    .query<
+                      { hash: string; revision: number },
+                      [string, string]
+                    >("SELECT hash,revision FROM sent WHERE session=? AND source=?")
+                    .get(pending.id, sourceId)
+                if (saved?.hash === hash) continue
+                await rad(`/sessions/${record.id}/tools`, {
+                  eventId: eventId(pending.id + ":" + sourceId),
+                  tool: part.name.slice(0, 100),
+                  summary,
+                  status,
+                  occurredAt: new Date(part.time.created).toISOString(),
+                })
+                this.sent(pending.id, sourceId, hash, (saved?.revision ?? 0) + 1)
               }
             }
             cursor = page.cursor.next
@@ -121,12 +182,8 @@ export class RadSync {
             >("SELECT id,name,tool,status FROM mcp WHERE session=?")
             .all(pending.id)
           for (const event of events) {
-            const hex = createHash("sha256")
-              .update(pending.id + ":" + event.id)
-              .digest("hex")
-            const eventId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`
             await rad(`/sessions/${record.id}/mcp`, {
-              eventId,
+              eventId: eventId(pending.id + ":" + event.id),
               name: event.name,
               tool: event.tool,
               status: event.status,
@@ -144,7 +201,29 @@ export class RadSync {
       this.running = false
     }
   }
+  private sent(session: string, source: string, hash: string, revision: number) {
+    this.journal
+      .query(
+        "INSERT INTO sent VALUES(?,?,?,?) ON CONFLICT(session,source) DO UPDATE SET hash=excluded.hash,revision=excluded.revision",
+      )
+      .run(session, source, hash, revision)
+  }
   close() {
     this.journal.close()
   }
+}
+
+/** A stable UUID for an event, so RAD treats a resend as the same event. */
+function eventId(seed: string) {
+  const hex = createHash("sha256").update(seed).digest("hex")
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
+function summarize(input: Record<string, unknown>) {
+  return SUMMARY_KEYS.map((key) => input[key])
+    .filter((value) => typeof value === "string")
+    .map((value) => value.replace(/\s+/g, " ").trim())
+    .filter((value) => value.length > 0)
+    .join(" · ")
+    .slice(0, 500)
 }

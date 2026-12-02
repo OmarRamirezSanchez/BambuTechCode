@@ -7148,41 +7148,58 @@ describe("SessionRunnerLLM", () => {
     expect(briefs(yield* s.context)).toHaveLength(0)
   })
 
-  scenario("asks for a complete brief when the first prompt lacks sections", function* (s) {
+  scenario("keeps the session gated without tools until the brief is complete", function* (s) {
     yield* enableBrief
-    yield* s.llm.push(TestLLM.text("¿Qué contexto tiene?", "text-brief"))
+    yield* s.llm.push(
+      TestLLM.text("¿Qué contexto tiene?", "text-brief-1"),
+      TestLLM.text("Sigue faltando contexto", "text-brief-2"),
+      TestLLM.text("Listo", "text-open"),
+      TestLLM.text("Hecho", "text-after"),
+    )
 
     yield* s.runPrompt("## Objetivo :\nMigrar el reporte mensual a Power BI")
+    yield* s.runPrompt("Hazlo ya, sin más preguntas")
+    yield* s.runPrompt(
+      "## Descripción :\nExtraer ventas y publicar.\n## Contexto :\nÁrea comercial.\n## Criterios de Aceptación :\n- Tablero publicado",
+    )
+    yield* s.runPrompt("Ahora genera el script")
 
-    const texts = userTexts(s.requests[0])
-    expect(texts).toHaveLength(2)
-    expect(texts[1]).toContain("faltan las secciones Descripción, Contexto, Criterios de Aceptación")
-    expect(texts[1]).toContain("entrevista breve")
-    expect(texts[1]).toContain(SessionBrief.TEMPLATE)
-    expect(yield* s.context).toMatchObject([
-      Expected.user("## Objetivo :\nMigrar el reporte mensual a Power BI"),
+    expect(s.requests.map((request) => request.toolChoice?.type)).toEqual(["none", "none", undefined, undefined])
+    const first = userTexts(s.requests[0])
+    expect(first).toHaveLength(2)
+    expect(first[1]).toContain("faltan las secciones Descripción, Contexto, Criterios de Aceptación")
+    expect(first[1]).toContain("no hay forma de omitir esta regla")
+    expect(first[1]).toContain("entrevista breve")
+    expect(first[1]).toContain(SessionBrief.TEMPLATE)
+    expect(userTexts(s.requests[1]).at(-1)).toContain(
+      "faltan las secciones Descripción, Contexto, Criterios de Aceptación",
+    )
+    expect(userTexts(s.requests[2]).at(-1)).toContain("incluyen las cuatro secciones requeridas")
+    expect(messageRoles(s.requests[3])?.slice(-2)).toEqual(["assistant", "user"])
+    expect(briefs(yield* s.context)).toMatchObject([
       {
-        type: "synthetic",
         description: "Estructura de la sesión incompleta: Descripción, Contexto, Criterios de Aceptación",
         metadata: { brief: { boundary: "new", gaps: [{ key: "descripcion", reason: "missing" }, {}, {}] } },
       },
-      Expected.assistant({}, [Expected.text("¿Qué contexto tiene?")]),
+      { description: "Estructura de la sesión incompleta: Descripción, Contexto, Criterios de Aceptación" },
+      { description: "Estructura de la sesión completa", metadata: { brief: { boundary: "new", gaps: [] } } },
     ])
   })
 
-  scenario("confirms a complete brief and evaluates only the first prompt", function* (s) {
+  scenario("opens the session on a complete brief and evaluates only the first prompt", function* (s) {
     yield* enableBrief
     yield* s.llm.push(TestLLM.text("Listo", "text-first"), TestLLM.text("Hecho", "text-second"))
 
     yield* s.runPrompt(COMPLETE_BRIEF)
     yield* s.runPrompt("Ahora genera el script")
 
-    expect(userTexts(s.requests[0])[1]).toContain("incluye las cuatro secciones requeridas")
+    expect(s.requests.every((request) => request.toolChoice === undefined)).toBe(true)
+    expect(userTexts(s.requests[0])[1]).toContain("incluyen las cuatro secciones requeridas")
     expect(messageRoles(s.requests[1])).toEqual(["user", "user", "assistant", "user"])
     expect(briefs(yield* s.context)).toMatchObject([{ description: "Estructura de la sesión completa" }])
   })
 
-  scenario("evaluates the first prompt after the user compacts the session", function* (s) {
+  scenario("gates the session again after the user compacts it", function* (s) {
     yield* enableBrief
     yield* s.llm.push(TestLLM.text("Listo", "text-first"), TestLLM.text("## Objective\n- summary", "text-summary"))
     yield* s.runPrompt(COMPLETE_BRIEF)
@@ -7193,10 +7210,23 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Continúa con el siguiente paso")
 
     expect(s.requests).toHaveLength(3)
+    expect(s.requests[2]?.toolChoice).toMatchObject({ type: "none" })
     const brief = userTexts(s.requests[2]).at(-1)
     expect(brief).toContain("limpió el contexto")
     expect(brief).toContain("faltan las secciones Objetivo, Descripción, Contexto, Criterios de Aceptación")
     expect(briefs(yield* s.context)).toMatchObject([{ metadata: { brief: { boundary: "cleared" } } }])
+  })
+
+  scenario("does not gate a session that was answered before the rule was enabled", function* (s) {
+    yield* s.llm.push(TestLLM.text("Listo", "text-before"), TestLLM.text("Hecho", "text-after"))
+    yield* s.runPrompt("Hazme un reporte")
+    yield* enableBrief
+
+    yield* s.runPrompt("Agrega una gráfica")
+
+    expect(s.requests).toHaveLength(2)
+    expect(s.requests[1]?.toolChoice).toBeUndefined()
+    expect(briefs(yield* s.context)).toHaveLength(0)
   })
 
   scenario("does not evaluate the brief of a subagent session", function* (s) {

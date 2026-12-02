@@ -199,9 +199,9 @@ const layer = Layer.effect(
                       onlyIfMissing: true,
                     })
                   if (promoted > 0) step = 1
-                  // The brief's verdict must be in the history this step loads.
-                  if (promoted > 0) yield* brief.apply(sessionID)
-                  return { _tag: "Ready" as const, context: yield* context.load(selected) }
+                  // The brief's verdict must be in the history this step loads; a closed gate runs it without tools.
+                  const gate = yield* brief.apply(sessionID)
+                  return { _tag: "Ready" as const, context: yield* context.load(selected), gate }
                 }),
               )
               if (ready) return ready
@@ -213,7 +213,7 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
-        continuing = yield* runStep(next.context, step)
+        continuing = yield* runStep(next.context, step, next.gate)
         stepped = true
         step++
         force = false
@@ -231,7 +231,11 @@ const layer = Layer.effect(
     })
 
     /** Owns logical Step policy; each attempt owns its streaming, tools, and durable settlement. */
-    const runStep = Effect.fn("SessionRunner.runStep")(function* (first: SessionContext.Loaded, step: number) {
+    const runStep = Effect.fn("SessionRunner.runStep")(function* (
+      first: SessionContext.Loaded,
+      step: number,
+      gate: SessionBrief.Gate,
+    ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
       const retry = yield* SessionRunnerRetry.make(bus, sessionID)
@@ -268,8 +272,8 @@ const layer = Layer.effect(
             messages: stepLimitReached
               ? [...transcript.messages, Message.assistant(MAX_STEPS_PROMPT)]
               : transcript.messages,
-            // Keep tool definitions on the final Step to preserve the provider's cached prefix.
-            toolChoice: stepLimitReached ? "none" : undefined,
+            // Keep tool definitions on the final Step, and on a gated one, to preserve the provider's cached prefix.
+            toolChoice: stepLimitReached || gate === "closed" ? "none" : undefined,
             webSocket: "session",
             inputTokens: estimate,
           })
